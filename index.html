@@ -36,6 +36,8 @@ header p{margin:0;color:var(--muted);font-size:14px;flex-basis:100%}
 .stage{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
 canvas#out{display:block;width:100%;max-width:580px;margin:0 auto;aspect-ratio:4/5;height:auto;border-radius:4px;box-shadow:0 10px 34px rgba(16,48,110,.18);touch-action:none;cursor:grab;background:#fff}
 canvas#out.dragging{cursor:grabbing}
+canvas#out.erasing{cursor:crosshair}
+.erase{display:flex;flex-direction:column;gap:6px}
 .busy{position:absolute;inset:12px;display:flex;align-items:center;justify-content:center;pointer-events:none}
 .busy span{background:rgba(16,48,110,.88);color:#fff;font:600 15px/1.35 system-ui,sans-serif;padding:12px 16px;border-radius:10px;max-width:80%;text-align:center}
 .hint{font-size:13px;color:var(--muted);text-align:center;margin:10px 0 0}
@@ -61,7 +63,7 @@ input[type=text]:focus-visible,button:focus-visible,.upload:focus-within,.check:
 .role[aria-pressed=true]::before{content:"✓";border-color:var(--accent);background:var(--accent)}
 .nudge{flex-wrap:wrap;gap:6px}
 .nudge .ghost{min-width:44px;min-height:40px}
-#flip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+#flip[aria-pressed=true],#erase[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .seg button{font:inherit;font-size:15px;font-weight:600;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:2px}
 .seg button small{font-weight:400;font-size:12px;color:var(--muted)}
@@ -126,6 +128,13 @@ input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
           <button type="button" class="ghost" data-move="1,0" aria-label="Posunúť doprava">→</button>
           <button type="button" class="ghost" id="flip" aria-pressed="false">⇋ Zrkadliť</button>
           <button type="button" class="ghost" id="reset">Vycentrovať</button>
+        </div>
+        <div class="erase" id="eraseBox" hidden>
+          <div class="row nudge">
+            <button type="button" class="ghost" id="erase" aria-pressed="false">✂ Odstrániť objekt</button>
+            <button type="button" class="ghost" id="restore">Zobraziť všetko</button>
+          </div>
+          <p class="bgstate" id="eraseHint">Ak ostal pri postave iný predmet, klikni na Odstrániť objekt a potom ťukni na predmet v náhľade.</p>
         </div>
       </div>
 
@@ -497,6 +506,7 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
   }
   function render() {
     if (!bgLayer) return;
+    if (typeof changed === "function") changed();
     ctx.globalAlpha = 1; ctx.shadowColor = "transparent";
     ctx.drawImage(bgLayer, 0, 0);
     drawPerson(ctx);
@@ -534,26 +544,60 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
     session._ort = ort;
     return session;
   }
-  async function removeBackground(src, progress) {
-    const sess = await getSession(progress), ort = sess._ort;
-    progress("Odstraňujem pozadie…");
-    await new Promise(r => setTimeout(r, 30));
-    const N = 320, c = mk(N, N), g = c.getContext("2d");
-    g.drawImage(src, 0, 0, N, N);
-    const d = g.getImageData(0, 0, N, N).data;
-    let mx = 1; for (let i = 0; i < d.length; i += 4) mx = Math.max(mx, d[i], d[i + 1], d[i + 2]);
-    const mean = [.485, .456, .406], std = [.229, .224, .225], inp = new Float32Array(3 * N * N);
-    for (let p = 0, i = 0; p < N * N; p++, i += 4) for (let ch = 0; ch < 3; ch++) inp[ch * N * N + p] = (d[i + ch] / mx - mean[ch]) / std[ch];
-    const feeds = {}; feeds[sess.inputNames[0]] = new ort.Tensor("float32", inp, [1, 3, N, N]);
-    const out = await sess.run(feeds);
-    const m = out[sess.outputNames[0]].data;
-    let lo = Infinity, hi = -Infinity; for (const v of m) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  // ---------- separating the person from other objects ----------
+  // The model marks everything that stands out (a person, but also a punching glove). The mask is split into
+  // separate objects; each blurry in-between pixel goes to the nearest object. The person is chosen automatically
+  // (large and reaching highest up); other objects can be removed by tapping them.
+  let seg = null;   // { N, m (0..1), lab, comps, keep:Set, auto:Set }
+  function segment(raw, N) {
+    let lo = Infinity, hi = -Infinity; for (const v of raw) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    const m = new Float32Array(N * N); for (let p = 0; p < N * N; p++) m[p] = (raw[p] - lo) / (hi - lo + 1e-8);
+    const CORE = .5, LOW = .1, lab = new Int32Array(N * N), comps = [], st = new Int32Array(N * N);
+    for (let p = 0; p < N * N; p++) {
+      if (lab[p] || m[p] < CORE) continue;
+      const id = comps.length + 1; let n = 0, sp = 0, x0 = N, y0 = N, x1 = 0, y1 = 0;
+      st[sp++] = p; lab[p] = id;
+      while (sp) {
+        const q = st[--sp], x = q % N, y = (q / N) | 0; n++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+          const r = ny * N + nx; if (!lab[r] && m[r] >= CORE) { lab[r] = id; st[sp++] = r; }
+        }
+      }
+      comps.push({ id, n, x0, y0, x1, y1 });
+    }
+    // grow every object outwards over the softer pixels, breadth-first, so a blurry bridge is split between them
+    let front = []; for (let p = 0; p < N * N; p++) if (lab[p]) front.push(p);
+    while (front.length) {
+      const next = [];
+      for (const q of front) {
+        const x = q % N, nb = [x > 0 ? q - 1 : -1, x < N - 1 ? q + 1 : -1, q - N, q + N];
+        for (const r of nb) if (r >= 0 && r < N * N && !lab[r] && m[r] >= LOW) { lab[r] = lab[q]; next.push(r); }
+      }
+      front = next;
+    }
+    const keep = new Set();
+    if (comps.length) {
+      const score = c => c.n * (1.5 - c.y0 / N);
+      const M = comps.reduce((a, b) => score(b) > score(a) ? b : a);
+      keep.add(M.id);
+      const pad = .04 * N;
+      comps.forEach(c => {   // small pieces right next to the person (a hand or foot split off)
+        if (c === M || c.n < M.n * .01 || c.n > M.n * .2) return;
+        if (c.x1 >= M.x0 - pad && c.x0 <= M.x1 + pad && c.y1 >= M.y0 - pad && c.y0 <= M.y1 + pad) keep.add(c.id);
+      });
+    }
+    return { N, m, lab, comps, keep, auto: new Set(keep) };
+  }
+  function buildCutout(src) {
+    const { N, m, lab, keep } = seg;
     const mc = mk(N, N), mg = mc.getContext("2d"), md = mg.createImageData(N, N);
-    for (let p = 0; p < N * N; p++) { const v = (m[p] - lo) / (hi - lo + 1e-8) * 255; md.data[p * 4] = md.data[p * 4 + 1] = md.data[p * 4 + 2] = v; md.data[p * 4 + 3] = 255; }
+    for (let p = 0; p < N * N; p++) { const v = keep.has(lab[p]) ? m[p] * 255 : 0; md.data[p * 4] = md.data[p * 4 + 1] = md.data[p * 4 + 2] = v; md.data[p * 4 + 3] = 255; }
     mg.putImageData(md, 0, 0);
     const w = src.width, h = src.height, big = mk(w, h), bg = big.getContext("2d");
     bg.imageSmoothingEnabled = true; bg.imageSmoothingQuality = "high"; bg.drawImage(mc, 0, 0, w, h);
-    const mask = bg.getImageData(0, 0, w, h), md2 = mask.data;
+    const md2 = bg.getImageData(0, 0, w, h).data;
     const res = mk(w, h), rg = res.getContext("2d"); rg.drawImage(src, 0, 0);
     const px = rg.getImageData(0, 0, w, h), pd = px.data;
     let x0 = w, y0 = h, x1 = 0, y1 = 0;
@@ -566,6 +610,37 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
     if (x1 <= x0 || y1 <= y0) throw new Error("no-person");
     bbox = { x: x0, y: y0, w: x1 - x0, h: y1 - y0, bottom: y1 > h * .96 };
     return res;
+  }
+  async function removeBackground(src, progress) {
+    const sess = await getSession(progress), ort = sess._ort;
+    progress("Odstraňujem pozadie…");
+    await new Promise(r => setTimeout(r, 30));
+    const N = 320, c = mk(N, N), g = c.getContext("2d");
+    g.drawImage(src, 0, 0, N, N);
+    const d = g.getImageData(0, 0, N, N).data;
+    let mx = 1; for (let i = 0; i < d.length; i += 4) mx = Math.max(mx, d[i], d[i + 1], d[i + 2]);
+    const mean = [.485, .456, .406], std = [.229, .224, .225], inp = new Float32Array(3 * N * N);
+    for (let p = 0, i = 0; p < N * N; p++, i += 4) for (let ch = 0; ch < 3; ch++) inp[ch * N * N + p] = (d[i + ch] / mx - mean[ch]) / std[ch];
+    const feeds = {}; feeds[sess.inputNames[0]] = new ort.Tensor("float32", inp, [1, 3, N, N]);
+    const out = await sess.run(feeds);
+    seg = segment(out[sess.outputNames[0]].data, N);
+    return buildCutout(src);
+  }
+  // canvas point -> object id under it (or 0)
+  function objectAt(cx, cy) {
+    if (!seg || !cutout) return 0;
+    const src = cutout, f = baseFit(src), z = state.zoom, ax = PX, ay = TOP + 900;
+    const s = f.s * z, x = ax + (f.x - ax) * z + state.dx, y = ay + (f.y - ay) * z + state.dy;
+    if (state.flip) { const mid = x + (f.b.x + f.b.w / 2) * s; cx = 2 * mid - cx; }
+    const sx = (cx - x) / s, sy = (cy - y) / s;
+    if (sx < 0 || sy < 0 || sx >= src.width || sy >= src.height) return 0;
+    const N = seg.N, mx = Math.floor(sx / src.width * N), my = Math.floor(sy / src.height * N);
+    // look in a small neighbourhood so a tap on the soft edge still counts
+    for (let r = 0; r <= 3; r++) for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+      const X = mx + dx, Y = my + dy; if (X < 0 || Y < 0 || X >= N || Y >= N) continue;
+      const id = seg.lab[Y * N + X]; if (id && seg.keep.has(id)) return id;
+    }
+    return 0;
   }
 
   // ---------- inputs ----------
@@ -581,6 +656,7 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
     busy("Pripravujem…");
     try {
       cutout = await removeBackground(photo, t => { busy(t); setBg(t); });
+      $("eraseBox").hidden = false;
       setBg("Pozadie odstránené.", "ok");
     } catch (e) {
       console.warn(e); cutout = null;
@@ -600,7 +676,7 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
     catch { setStatus(/hei[cf]/i.test(f.type + f.name) ? "Formát HEIC tento prehliadač nevie otvoriť. Ulož fotku ako JPG a skús znova." : "Túto fotku sa nepodarilo načítať. Skús JPG alebo PNG.", "err"); return; }
     const k = Math.min(1, 1800 / Math.max(img.width, img.height));
     photo = mk(Math.round(img.width * k), Math.round(img.height * k)); photo.getContext("2d").drawImage(img, 0, 0, photo.width, photo.height);
-    cutout = null; bbox = null;
+    cutout = null; bbox = null; seg = null; $("eraseBox").hidden = true; setErasing(false);
     $("thumb").style.backgroundImage = `url("${url}")`;
     const n = f.name || "fotka"; $("fileName").textContent = n.length > 34 ? n.slice(0, 31) + "…" : n;
     setStatus(""); hideFallback(); resetPos(); render();
@@ -663,10 +739,27 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
   $("reset").addEventListener("click", () => { resetPos(); render(); });
 
   // drag + pinch + wheel on the preview
-  const pts = new Map(); let last = null, pinch0 = null;
+  const pts = new Map(); let last = null, pinch0 = null, erasing = false;
+  function setErasing(on) { erasing = on; $("erase").setAttribute("aria-pressed", String(on)); cv.classList.toggle("erasing", on); }
+  $("erase").addEventListener("click", () => { setErasing(!erasing); if (erasing) setBg("Ťukni v náhľade na predmet, ktorý chceš odstrániť."); else setBg("Pozadie odstránené.", "ok"); });
+  $("restore").addEventListener("click", () => {
+    if (!seg) return;
+    const big = Math.max(...seg.comps.map(c => c.n));
+    seg.keep = new Set(seg.comps.filter(c => c.n >= big * .01).map(c => c.id));
+    cutout = buildCutout(photo); resetPos(); hideFallback();
+    setErasing(true); setBg("Zobrazené sú všetky vystrihnuté objekty. Ťukni na tie, ktoré tam nemajú byť.");
+    render();
+  });
   const k = () => W / cv.getBoundingClientRect().width;
   cv.addEventListener("pointerdown", e => {
     if (!photo) { $("file").click(); return; }
+    if (erasing) {
+      const r = cv.getBoundingClientRect(), id = objectAt((e.clientX - r.left) * W / r.width, (e.clientY - r.top) * cv.height / r.height);
+      if (!id) { setBg("Tam nie je žiadny vystrihnutý objekt. Ťukni priamo na predmet, ktorý chceš odstrániť."); return; }
+      if (seg.keep.size === 1) { setBg("Toto je posledný objekt. Ak sa vystrihol zlý, klikni na Zobraziť všetko.", "err"); return; }
+      seg.keep.delete(id); cutout = buildCutout(photo); resetPos(); hideFallback();
+      setBg("Objekt odstránený. Ťukni na ďalší alebo klikni znova na Odstrániť objekt a skonči.", "ok"); render(); return;
+    }
     cv.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]); cv.classList.add("dragging");
     if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), z: state.zoom }; }
     last = [e.clientX, e.clientY];
@@ -688,38 +781,70 @@ const ASSETS = {aetf:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgwAAADwCAYA
 
   // ---------- save ----------
   const slug = t => t.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase();
-  $("form").addEventListener("submit", async e => {
+  // The finished image is prepared in advance (shortly after every change), so tapping the button can hand it
+  // straight to the phone's share sheet: phones allow that only right after a tap, not after a long wait.
+  let ready = null, readyVer = 0, ver = 0, prepTimer = 0;
+  function outputCanvas() {
+    const [ow, oh] = FMT[state.fmt].out;
+    if (ow === cv.width && oh === cv.height) return cv;
+    const o = mk(ow, oh), og = o.getContext("2d"); og.imageSmoothingQuality = "high"; og.drawImage(cv, 0, 0, ow, oh); return o;
+  }
+  function prepare() {
+    const v = ver, o = outputCanvas();
+    o.toBlob(b => { if (b && v === ver) { ready = b; readyVer = v; } }, "image/jpeg", .93);
+  }
+  function changed() { ver++; ready = null; clearTimeout(prepTimer); if (photo) prepTimer = setTimeout(prepare, 350); }
+  const fileName = () => `porec2026-${slug(state.name) || "karta"}-${slug(roleList().join("-")) || "rola"}${state.fmt === "story" ? "-story" : ""}.jpg`;
+  function showFallback(o) { $("fallbackImg").src = (o || outputCanvas()).toDataURL("image/jpeg", .93); $("fallback").hidden = false; }
+  function plainDownload(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement("a"), { href: url, download: name });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+  $("form").addEventListener("submit", e => {
     e.preventDefault();
     if (!photo) { setStatus("Najprv nahraj fotku.", "err"); return; }
     if (!state.name.trim()) { setStatus("Doplň meno a priezvisko.", "err"); $("name").focus(); return; }
-    render();
     if (!state.roles.length) { setStatus("Označ aspoň jednu rolu.", "err"); return; }
-    const role = roleList().join("-");
-    const filename = `porec2026-${slug(state.name) || "karta"}-${slug(role) || "rola"}${state.fmt === "story" ? "-story" : ""}.jpg`;
-    const [ow, oh] = FMT[state.fmt].out;
-    let outCv = cv;
-    if (ow !== cv.width) { outCv = mk(ow, oh); const og = outCv.getContext("2d"); og.imageSmoothingQuality = "high"; og.drawImage(cv, 0, 0, ow, oh); }
-    const blob = await new Promise(r => outCv.toBlob(r, "image/jpeg", .93));
-    $("save").disabled = true; setStatus("");
-    try {
-      const dl = window.claude && window.claude.use ? await window.claude.use("downloads").catch(() => null) : null;
-      if (dl) {
-        try { await dl.save({ filename, data: blob }); setStatus("Uložené: " + filename, "ok"); return; }
-        catch (err) { if (err && err.code === "declined") { setStatus("Ukladanie zrušené."); return; } }
-      } else {
-        const file = new File([blob], filename, { type: "image/jpeg" });
-        if (matchMedia("(pointer: coarse)").matches && navigator.canShare && navigator.canShare({ files: [file] })) {
-          try { await navigator.share({ files: [file] }); setStatus("Hotovo. Obrázok ulož do galérie alebo pošli rovno na FB či IG.", "ok"); return; }
-          catch (err) { if (err && err.name === "AbortError") return; }
+    const name = fileName(), mobile = matchMedia("(pointer: coarse)").matches;
+    setStatus("");
+    const blob = ready && readyVer === ver ? ready : null;
+    // 1) inside Claude: its own save dialog
+    if (window.claude && window.claude.use) {
+      (async () => {
+        const b = blob || await new Promise(r => outputCanvas().toBlob(r, "image/jpeg", .93));
+        const dl = await window.claude.use("downloads").catch(() => null);
+        if (dl) {
+          try { await dl.save({ filename: name, data: b }); setStatus("Uložené: " + name, "ok"); return; }
+          catch (err) { if (err && err.code === "declined") { setStatus("Ukladanie zrušené."); return; } }
         }
-        const url = URL.createObjectURL(blob);
-        const a = Object.assign(document.createElement("a"), { href: url, download: filename });
-        document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-        setStatus("Stiahnuté: " + filename, "ok");
+        showFallback(); setStatus("Podrž prst na obrázku nižšie a zvoľ Uložiť obrázok.", "err");
+      })();
+      return;
+    }
+    // 2) phone: share sheet (Uložiť obrázok / Instagram / Facebook…), called right away while the tap still counts
+    if (mobile && blob) {
+      const file = new File([blob], name, { type: "image/jpeg" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        navigator.share({ files: [file] })
+          .then(() => setStatus("Hotovo. Obrázok si ulož do galérie alebo ho pošli rovno na Facebook či Instagram.", "ok"))
+          .catch(err => {
+            if (err && err.name === "AbortError") return;
+            plainDownload(blob, name); showFallback(); setStatus("Ak sa obrázok neuložil, podrž prst na obrázku nižšie a zvoľ Uložiť obrázok.");
+          });
+        showFallback();
+        return;
       }
-      $("fallbackImg").src = outCv.toDataURL("image/jpeg", .93); $("fallback").hidden = false;
-    } finally { $("save").disabled = false; }
+    }
+    // 3) computer (and phones without sharing): ordinary download
+    const go = b => {
+      plainDownload(b, name);
+      setStatus("Stiahnuté: " + name, "ok");
+      if (mobile) { showFallback(); setStatus("Ak sa obrázok nestiahol, podrž prst na obrázku nižšie a zvoľ Uložiť obrázok."); }
+    };
+    if (blob) go(blob); else outputCanvas().toBlob(b => b ? go(b) : (showFallback(), setStatus("Podrž prst na obrázku nižšie a zvoľ Uložiť obrázok.", "err")), "image/jpeg", .93);
   });
+
 
   // ---------- boot ----------
   const fontsReady = document.fonts ? Promise.all([
